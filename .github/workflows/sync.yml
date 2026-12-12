@@ -30,6 +30,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
   group: sync-main
   cancel-in-progress: false
@@ -38,14 +41,16 @@ jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
 
@@ -69,12 +74,107 @@ jobs:
         env:
           MANIFEST_GZ_B64: ${{ secrets.MANIFEST_GZ_B64 }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HUB_DISABLE_TELEMETRY: "1"
           SYNC_MODE: ${{ inputs.mode || 'all-ordered' }}
           MAX_WORKERS: ${{ inputs.max_workers || '2' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           SHARD_INDEX: ${{ matrix.shard }}
           TOTAL_SHARDS: "5"
         run: python3 -u sync.py
+
+      - if: always()
+        run: rm -rf ~/.config/rclone
+
+  verify-and-stop:
+    needs: run
+    if: ${{ always() && (inputs.mode == '' || inputs.mode == 'all-ordered') && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          pip install --quiet --upgrade huggingface_hub
+
+      - name: setup remote
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          mkdir -p ~/.config/rclone
+          printf "%s\n" "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: verify all models and auto-disable if complete
+        env:
+          MANIFEST_GZ_B64: ${{ secrets.MANIFEST_GZ_B64 }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_HUB_DISABLE_TELEMETRY: "1"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - << 'PYEOF'
+          import base64, fnmatch, gzip, json, os, subprocess, sys
+          from huggingface_hub import HfApi
+          from huggingface_hub.hf_api import RepoFile
+
+          cfg = json.loads(gzip.decompress(base64.b64decode(os.environ["MANIFEST_GZ_B64"].strip())).decode("utf-8"))
+          base = cfg["dropbox_base_path"].rstrip("/")
+          items = cfg["models"]
+          api = HfApi(token=(os.environ.get("HF_TOKEN") or "").strip() or None)
+
+          def match_any(path, pats):
+              b = path.rsplit("/", 1)[-1]
+              return any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(b, p) for p in pats)
+
+          def remote_sizes(dest):
+              p = subprocess.run(["rclone", "lsjson", "--recursive", "--files-only", dest], capture_output=True, text=True)
+              if p.returncode != 0 or not p.stdout.strip():
+                  return {}
+              return {e["Path"]: int(e.get("Size", -1)) for e in json.loads(p.stdout)}
+
+          missing_total, api_errors, empty_matches = 0, 0, 0
+          for idx, item in enumerate(items, 1):
+              repo_id = item["repo_id"]
+              dest = f"{base}/{item['dest_subpath'].strip('/')}"
+              inc = [p.strip() for p in (item.get("include_patterns") or "").split(",") if p.strip()]
+              exc = [p.strip() for p in (item.get("exclude_patterns") or "").split(",") if p.strip()]
+              try:
+                  tree = api.list_repo_tree(repo_id=repo_id, revision=item.get("revision", "main"), repo_type=item.get("repo_type", "model"), recursive=True)
+                  files = [x for x in tree if isinstance(x, RepoFile)]
+              except Exception as e:
+                  print(f"[ERR {idx:02d}] API check failed ({type(e).__name__})", flush=True)
+                  api_errors += 1
+                  continue
+              if inc:
+                  files = [f for f in files if match_any(f.path, inc)]
+              if exc:
+                  files = [f for f in files if not match_any(f.path, exc)]
+              if not files:
+                  empty_matches += 1
+                  continue
+              existing = remote_sizes(dest)
+              miss = [f for f in files if not (existing.get(f.path) is not None and (f.size is None or existing[f.path] == f.size))]
+              if miss:
+                  missing_total += len(miss)
+                  print(f"[PENDING {idx:02d}] missing={len(miss)}/{len(files)}", flush=True)
+
+          print(f"Summary: models={len(items)} missing_files={missing_total} api_errors={api_errors} empty_matches={empty_matches}", flush=True)
+          if missing_total == 0 and api_errors == 0 and empty_matches == 0:
+              print("All models 100% verified in Dropbox. Disabling scheduled workflow...", flush=True)
+              subprocess.run(
+                  ["gh", "api", "-X", "PUT", f"repos/{os.environ['GH_REPO']}/actions/workflows/sync.yml/disable"],
+                  check=True,
+              )
+              print("Workflow sync.yml disabled cleanly.", flush=True)
+          else:
+              print("Archive not yet 100% complete; leaving 6-hour schedule active.", flush=True)
+          PYEOF
 
       - if: always()
         run: rm -rf ~/.config/rclone
