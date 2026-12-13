@@ -57,7 +57,7 @@ def stream_file(idx, total, tag, entry, repo_id, repo_type, rev, dest, token, tp
         "--dropbox-chunk-size", "148M",
         "--dropbox-pacer-min-sleep", "100ms",
         "--tpslimit", str(tps), "--tpslimit-burst", str(tps),
-        "--retries", "10", "--low-level-retries", "25", "--log-level", "CRITICAL",
+        "--retries", "12", "--low-level-retries", "30", "--log-level", "CRITICAL",
     ]
     err = "err"
     for attempt in range(1, 5):
@@ -111,7 +111,7 @@ def stream_file(idx, total, tag, entry, repo_id, repo_type, rev, dest, token, tp
     return "fail"
 
 
-def sync_item(api, tag, item, base_path, workers, token, dry_run):
+def sync_item(api, tag, item, base_path, workers, token, dry_run, shard, shards):
     if expired():
         return 0, True
     tps = max(2, 6 // workers)
@@ -126,7 +126,7 @@ def sync_item(api, tag, item, base_path, workers, token, dry_run):
     except Exception as e:
         print(f"[{tag}] skip ({type(e).__name__})", flush=True)
         return 0, False
-    files = [x for x in tree if isinstance(x, RepoFile)]
+    files = sorted((x for x in tree if isinstance(x, RepoFile)), key=lambda f: f.path)
     if inc:
         files = [f for f in files if match_any(f.path, inc)]
     if exc:
@@ -134,9 +134,15 @@ def sync_item(api, tag, item, base_path, workers, token, dry_run):
     if not files:
         return 0, False
     existing = remote_sizes(dest)
-    queue = [f for f in files if not (existing.get(f.path) is not None and (f.size is None or existing[f.path] == f.size))]
-    print(f"[{tag}] queued={len(queue)} ({fmt(sum(f.size or 0 for f in queue))}), skipped={len(files) - len(queue)}", flush=True)
-    if not queue or dry_run:
+    missing = [f for f in files if not (existing.get(f.path) is not None and (f.size is None or existing[f.path] == f.size))]
+    if not missing:
+        return 0, False
+    # File-level sharding: distribute missing files across all runners so giant models saturate bandwidth
+    queue = [f for j, f in enumerate(missing) if j % shards == shard]
+    if not queue:
+        return 0, False
+    print(f"[{tag}] mine={len(queue)}/{len(missing)} ({fmt(sum(f.size or 0 for f in queue))})", flush=True)
+    if dry_run:
         return 0, False
     hit_box, fails = False, 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
@@ -160,20 +166,19 @@ def main():
     items = cfg["models"]
     token = (os.environ.get("HF_TOKEN") or "").strip() or None
     mode = (os.environ.get("SYNC_MODE") or "all-ordered").strip()
-    workers = max(1, min(3, int(os.environ.get("MAX_WORKERS", "2"))))
+    workers = max(1, min(4, int(os.environ.get("MAX_WORKERS", "3"))))
     dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
     shard = int(os.environ.get("SHARD_INDEX", "0"))
-    shards = max(1, int(os.environ.get("TOTAL_SHARDS", "5")))
+    shards = max(1, int(os.environ.get("TOTAL_SHARDS", "12")))
     api = HfApi(token=token)
     phases = list(ORDER) if mode == "all-ordered" else [mode]
     print(f"shard {shard + 1}/{shards} mode={mode} workers={workers}", flush=True)
     rc = 0
     for p_idx, phase in enumerate(phases, 1):
         p_items = [m for m in items if m.get("batch") == phase]
-        mine = [(i, m) for i, m in enumerate(p_items) if i % shards == shard]
-        print(f"phase {p_idx}/{len(phases)}: {len(mine)} items", flush=True)
-        for i, item in mine:
-            res, hit = sync_item(api, f"S{shard}-P{p_idx}-I{i:02d}", item, base, workers, token, dry_run)
+        print(f"phase {p_idx}/{len(phases)}: scanning {len(p_items)} items", flush=True)
+        for i, item in enumerate(p_items):
+            res, hit = sync_item(api, f"S{shard}-P{p_idx}-I{i:02d}", item, base, workers, token, dry_run, shard, shards)
             if res:
                 rc = res
             if hit or expired():

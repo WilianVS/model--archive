@@ -2,7 +2,7 @@ name: sync
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -18,12 +18,13 @@ on:
       max_workers:
         description: "Workers per shard"
         required: false
-        default: "2"
+        default: "3"
         type: choice
         options:
           - "1"
           - "2"
           - "3"
+          - "4"
       dry_run:
         description: "Dry run"
         required: false
@@ -46,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -76,10 +77,10 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_HUB_DISABLE_TELEMETRY: "1"
           SYNC_MODE: ${{ inputs.mode || 'all-ordered' }}
-          MAX_WORKERS: ${{ inputs.max_workers || '2' }}
+          MAX_WORKERS: ${{ inputs.max_workers || '3' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           SHARD_INDEX: ${{ matrix.shard }}
-          TOTAL_SHARDS: "5"
+          TOTAL_SHARDS: "12"
         run: python3 -u sync.py
 
       - if: always()
@@ -119,7 +120,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           python3 - << 'PYEOF'
-          import base64, fnmatch, gzip, json, os, subprocess, sys
+          import base64, fnmatch, gzip, json, os, subprocess
           from huggingface_hub import HfApi
           from huggingface_hub.hf_api import RepoFile
 
@@ -173,7 +174,7 @@ jobs:
               )
               print("Workflow sync.yml disabled cleanly.", flush=True)
           else:
-              print("Archive not yet 100% complete; leaving 6-hour schedule active.", flush=True)
+              print("Archive not yet 100% complete; leaving schedule active.", flush=True)
           PYEOF
 
       - if: always()
