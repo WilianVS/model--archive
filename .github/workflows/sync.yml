@@ -55,9 +55,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: |
-          curl -fsSL https://rclone.org/install.sh | sudo bash
-          pip install --quiet --upgrade huggingface_hub requests
+      - name: install pinned rclone and python dependencies
+        env:
+          RCLONE_VERSION: "v1.76.1"
+          RCLONE_SHA256: "76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          zip_name="rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          curl -fsSL "https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/${zip_name}" -o "${tmp_dir}/${zip_name}"
+          echo "${RCLONE_SHA256}  ${tmp_dir}/${zip_name}" | sha256sum -c -
+          unzip -q "${tmp_dir}/${zip_name}" -d "$tmp_dir"
+          sudo install -m 755 "${tmp_dir}/rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
+          rclone version | head -n 1
+          pip install --quiet --no-cache-dir huggingface_hub==2.7.0 requests==2.34.2
 
       - name: setup remote
         env:
@@ -99,9 +111,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: |
-          curl -fsSL https://rclone.org/install.sh | sudo bash
-          pip install --quiet --upgrade huggingface_hub
+      - name: install pinned rclone and python dependencies
+        env:
+          RCLONE_VERSION: "v1.76.1"
+          RCLONE_SHA256: "76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          zip_name="rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          curl -fsSL "https://github.com/rclone/rclone/releases/download/${RCLONE_VERSION}/${zip_name}" -o "${tmp_dir}/${zip_name}"
+          echo "${RCLONE_SHA256}  ${tmp_dir}/${zip_name}" | sha256sum -c -
+          unzip -q "${tmp_dir}/${zip_name}" -d "$tmp_dir"
+          sudo install -m 755 "${tmp_dir}/rclone-${RCLONE_VERSION}-linux-amd64/rclone" /usr/local/bin/rclone
+          rclone version | head -n 1
+          pip install --quiet --no-cache-dir huggingface_hub==2.7.0
 
       - name: setup remote
         env:
